@@ -1,0 +1,62 @@
+name: build-ios
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-14
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure web/ exists (assets are not committed)
+        run: |
+          mkdir -p web
+          if [ ! -f web/index.html ]; then
+            cp tools/stub/index.html web/index.html
+          fi
+          du -sh web
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project VillageOfLewd.xcodeproj \
+            -scheme VillageOfLewd \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP="build/Build/Products/Release-iphoneos/VillageOfLewd.app"
+          test -d "$APP"
+          rm -rf out
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          ( cd out && zip -qry ../VillageOfLewd-shell.ipa Payload )
+          ls -lh VillageOfLewd-shell.ipa
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VillageOfLewd-shell-ipa
+          path: VillageOfLewd-shell.ipa
+          retention-days: 14

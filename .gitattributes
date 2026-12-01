@@ -1,0 +1,4 @@
+# Normalise line endings so Windows and the macOS CI runner agree.
+* text=auto eol=lf
+*.png binary
+*.ipa binary
