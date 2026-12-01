@@ -11,6 +11,9 @@ jobs:
     runs-on: macos-14
     timeout-minutes: 40
 
+    permissions:
+      contents: write
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -60,3 +63,18 @@ jobs:
           name: VillageOfLewd-shell-ipa
           path: VillageOfLewd-shell.ipa
           retention-days: 14
+
+      # Publish the ~1 MB shell IPA on a dedicated orphan branch so it can be
+      # fetched with a plain HTTPS GET (no token, no UI clicking).
+      - name: Publish shell IPA to "build" branch
+        run: |
+          set -e
+          cp VillageOfLewd-shell.ipa /tmp/VillageOfLewd-shell.ipa
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan build
+          git rm -rf . >/dev/null 2>&1 || true
+          cp /tmp/VillageOfLewd-shell.ipa .
+          git add VillageOfLewd-shell.ipa
+          git commit -m "shell ipa v${{ github.run_number }}"
+          git push -f origin build
