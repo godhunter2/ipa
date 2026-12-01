@@ -42,6 +42,8 @@ targets:
         CFBundleDisplayName: Mother Alicia
         CFBundleShortVersionString: "1.0"
         CFBundleVersion: "1"
+        # Stable loopback port: WebKit keys IndexedDB (MZ saves) by origin.
+        GameServerPort: 18766
         UILaunchScreen: {}
         UIStatusBarHidden: true
         UIViewControllerBasedStatusBarAppearance: false

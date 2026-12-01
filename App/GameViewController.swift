@@ -59,7 +59,12 @@ final class GameViewController: UIViewController {
         view.addSubview(webView)
         self.webView = webView
 
-        let server = LocalFileServer(root: webRoot)
+        // Fixed port per app: WebKit partitions IndexedDB (where MZ keeps its
+        // saves) by scheme+host+port, so a stable port is what makes saves
+        // survive a relaunch.
+        let preferredPort = (Bundle.main.object(forInfoDictionaryKey: "GameServerPort") as? Int)
+            .flatMap { UInt16(exactly: $0) } ?? 0
+        let server = LocalFileServer(root: webRoot, preferredPort: preferredPort)
         if server.start(), let url = URL(string: "http://127.0.0.1:\(server.port)/index.html") {
             self.server = server
             webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30))

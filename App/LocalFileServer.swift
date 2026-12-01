@@ -15,23 +15,41 @@ final class LocalFileServer {
     private let root: URL
     private let queue = DispatchQueue(label: "game.localserver", attributes: .concurrent)
     private var listener: NWListener?
+    private let preferredPort: UInt16
     private(set) var port: UInt16 = 0
 
-    init(root: URL) {
+    init(root: URL, preferredPort: UInt16 = 0) {
         self.root = root.standardizedFileURL
+        self.preferredPort = preferredPort
     }
 
-    /// Starts listening on loopback. Falls back to the first free port from a
-    /// small fixed range, because `NWListener` can report port 0 when asked for
-    /// an ephemeral loopback endpoint.
+    /// `true` when the game is served from the port configured for this app.
+    ///
+    /// This matters more than it looks: WebKit keys IndexedDB / localStorage by
+    /// `scheme://host:port`, so RPG Maker's `localforage` saves live under the
+    /// origin of the current run. An ephemeral port would therefore hand the
+    /// player a fresh, empty save store on every launch.
+    var isOnPreferredPort: Bool { preferredPort != 0 && port == preferredPort }
+
+    /// Starts listening on loopback, preferring the app's stable port so the
+    /// save database keeps its origin across launches. A short retry loop
+    /// covers the socket of a previous instance that is still being released;
+    /// the fixed range and finally an ephemeral port are only fallbacks.
     @discardableResult
     func start() -> Bool {
-        if startLoopbackEphemeral() { return true }
+        if preferredPort != 0 {
+            if startOnFixedPort(preferredPort, attempts: 5) {
+                NSLog("[game] serving on stable port %d", Int(preferredPort))
+                return true
+            }
+            NSLog("[game] stable port %d busy - falling back (saves stay in the old origin)",
+                  Int(preferredPort))
+        }
 
-        for candidate in Self.fallbackPorts {
+        for candidate in Self.fallbackPorts where candidate != preferredPort {
             if startOnFixedPort(candidate) { return true }
         }
-        return false
+        return startLoopbackEphemeral()
     }
 
     func stop() {
@@ -77,7 +95,19 @@ final class LocalFileServer {
         return false
     }
 
-    private func startOnFixedPort(_ candidate: UInt16) -> Bool {
+    private func startOnFixedPort(_ candidate: UInt16, attempts: Int = 1) -> Bool {
+        for attempt in 0..<max(1, attempts) {
+            if attempt > 0 {
+                // The old listener of a relaunched app can take a moment to let
+                // go of the socket; a few short retries are enough.
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            if bindFixed(candidate) { return true }
+        }
+        return false
+    }
+
+    private func bindFixed(_ candidate: UInt16) -> Bool {
         guard let nwPort = NWEndpoint.Port(rawValue: candidate) else { return false }
 
         let parameters = NWParameters.tcp
