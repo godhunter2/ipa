@@ -1,0 +1,83 @@
+name: build-ios-alicia
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "App/**"
+      - "project-alicia.yml"
+      - ".github/workflows/build-ios-alicia.yml"
+      - "tools/stub/**"
+
+jobs:
+  build:
+    name: Build unsigned IPA (Mother Alicia)
+    runs-on: macos-15
+    timeout-minutes: 40
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure web/ exists (assets are not committed)
+        run: |
+          mkdir -p web
+          if [ ! -f web/index.html ]; then
+            cp tools/stub/index.html web/index.html
+          fi
+          du -sh web
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project-alicia.yml
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project MotherAlicia.xcodeproj \
+            -scheme MotherAlicia \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP="build/Build/Products/Release-iphoneos/MotherAlicia.app"
+          test -d "$APP"
+          rm -rf out
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          ( cd out && zip -qry ../MotherAlicia-shell.ipa Payload )
+          ls -lh MotherAlicia-shell.ipa
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MotherAlicia-shell-ipa
+          path: MotherAlicia-shell.ipa
+          retention-days: 14
+
+      - name: Publish shell IPA to "build-alicia" branch
+        run: |
+          set -e
+          cp MotherAlicia-shell.ipa /tmp/MotherAlicia-shell.ipa
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan build-alicia
+          git rm -rf . >/dev/null 2>&1 || true
+          cp /tmp/MotherAlicia-shell.ipa .
+          git add MotherAlicia-shell.ipa
+          git commit -m "shell ipa v${{ github.run_number }}"
+          git push -f origin build-alicia
