@@ -18,6 +18,7 @@
 param(
     [string]$Remote = 'origin',
     [string]$Branch = 'build',
+    [string]$FileName = 'VillageOfLewd-shell.ipa',
     [string]$OutFile
 )
 
@@ -37,15 +38,15 @@ try {
         throw "Nhanh '$Branch' chua ton tai. Workflow 'build-ios' chua chay xong hoac da loi."
     }
 
-    git archive --format=zip --output=$tmpZip "FETCH_HEAD" "VillageOfLewd-shell.ipa"
+    git archive --format=zip --output=$tmpZip "FETCH_HEAD" "$FileName"
     if ($LASTEXITCODE -ne 0) { throw 'git archive that bai' }
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $extract = Join-Path ([System.IO.Path]::GetTempPath()) ('shell-' + [guid]::NewGuid().ToString('N'))
     [System.IO.Compression.ZipFile]::ExtractToDirectory($tmpZip, $extract)
 
-    $src = Join-Path $extract 'VillageOfLewd-shell.ipa'
-    if (-not (Test-Path $src)) { throw 'Khong thay VillageOfLewd-shell.ipa trong nhanh build' }
+    $src = Join-Path $extract $FileName
+    if (-not (Test-Path $src)) { throw "Khong thay $FileName trong nhanh $Branch" }
 
     Copy-Item $src $OutFile -Force
     Remove-Item $extract -Recurse -Force -ErrorAction SilentlyContinue

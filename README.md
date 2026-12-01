@@ -1,121 +1,177 @@
-# Village of Lewd Customs — iOS wrapper
+# RPG Maker MZ → iOS (`.ipa`)
 
-Chuyển game **RPG Maker MZ** (bản đóng gói NW.js) thành app `.ipa` cài trên iPhone.
+Chuyển game **RPG Maker MZ** (bản đóng gói NW.js cho Windows) thành app cài trên iPhone,
+không cần Mac, không cần tài khoản Developer.
 
-- Nguồn: `C:\Users\thuan\Downloads\Village of Lewd Customs-game` (1.480 MB)
-- Sau khi lọc: `web/` = **1.241 MB** (bỏ `Game.exe`, `nw.dll` 136MB, `*.pak`, `*.dll`, `icudtl.dat`, `swiftshader/`, `locales/` — tất cả đều là runtime Chromium, không phải nội dung game)
-- App: `WKWebView` + một HTTP server nhỏ chạy trên `127.0.0.1` để phục vụ thư mục `web/` trong app bundle
+Repo này chứa **2 app** dùng chung một Swift wrapper:
 
-## Vì sao cần HTTP server thay vì mở `file://`
+| App | Game | Bundle ID | Target | Workflow | Nhánh shell IPA |
+|---|---|---|---|---|---|
+| Village of Lewd | `Village of Lewd Customs-game` (1.480 MB) | `com.dazedtl.villageoflewdcustoms` | `VillageOfLewd` | `build-ios` | `build` |
+| Mother Alicia | `RJ01355493-The Branded Mother, Alicia` (1.701 MB) | `com.dazedtl.motheralicia` | `MotherAlicia` | `build-ios-alicia` | `build-alicia` |
 
-`js/libs/effekseer.min.js` (bản Emscripten) gọi `WebAssembly.instantiateStreaming()`. Hàm này **từ chối** nếu response không có `Content-Type: application/wasm` → `main.js` không bao giờ gọi `SceneManager.run()` → game treo ở vòng xoay loading. Ngoài ra MZ còn dùng `fetch()` để đọc JSON và `localforage` (IndexedDB) để lưu game, cả hai đều cần một origin HTTP thật.
+Cách hoạt động: `WKWebView` + một HTTP server nhỏ bind `127.0.0.1`, phục vụ thư mục `web/`
+nằm trong app bundle.
 
-`LocalFileServer.swift` bind vào loopback với bảng MIME tường minh (có `application/wasm`), nên hành vi giống hệt bản Chromium trên desktop.
+## Vì sao cần HTTP server thay vì `file://`
+
+1. `js/libs/effekseer.min.js` (Emscripten) gọi `WebAssembly.instantiateStreaming()` — hàm này
+   **từ chối** response không có `Content-Type: application/wasm`. Hỏng bước này thì
+   `main.js` không bao giờ gọi `SceneManager.run()` và game treo ở vòng xoay loading.
+2. MZ dùng `fetch()` để đọc JSON và `localforage` (IndexedDB) để lưu game — cả hai cần một
+   origin HTTP thật, không có trên `file://`.
+
+`App/LocalFileServer.swift` có bảng MIME tường minh (gồm `application/wasm`), bind loopback
+với cổng ngẫu nhiên (fallback 8765–8769). Nếu bind thất bại, code vẫn thử `loadFileURL`
+như phương án cuối.
 
 ## Cấu trúc
 
 ```
 VillageOfLewd-ios/
-├── project.yml                  # XcodeGen spec (project Xcode được sinh ra, không commit)
+├── project.yml                  # XcodeGen spec — app 1
+├── project-alicia.yml           # XcodeGen spec — app 2
 ├── App/
 │   ├── AppDelegate.swift
 │   ├── GameViewController.swift # WKWebView, landscape, ẩn status bar
 │   ├── LocalFileServer.swift    # HTTP server loopback + MIME table
-│   └── Assets.xcassets/         # icon 1024 (phóng từ icon 128 của game)
-├── web/                         # asset game (gitignore — 1.2 GB)
+│   ├── Assets.xcassets/         # icon app 1
+│   └── Alicia/Assets.xcassets/  # icon app 2
+├── web/                         # asset game đang build (gitignore)
 ├── tools/
-│   ├── prepare-assets.ps1       # copy + patch
-│   ├── build-ipa.ps1            # nhúng web/ vào shell IPA
+│   ├── prepare-assets.ps1       # copy + patch (game 1)
+│   ├── build-ipa.ps1            # nhúng web/ vào shell IPA (game 1)
+│   ├── build-all.ps1            # prepare + build một lệnh (game 1)
+│   ├── pack-game.py             # ĐÓNG GÓI CHUNG: stream asset, mã hoá _patch, nhúng save
+│   ├── preview-game.py          # chạy thử trên PC đúng như app sẽ chạy
+│   ├── fetch-shell.ps1          # tải shell IPA từ nhánh build
 │   └── stub/index.html          # trang placeholder cho CI
-└── .github/workflows/build-ios.yml
+└── .github/workflows/
+    ├── build-ios.yml            # app 1
+    └── build-ios-alicia.yml     # app 2
 ```
 
-## Bước 1 — Chuẩn bị asset (đã chạy xong)
+## Quy trình build
+
+**1. CI build shell IPA** (chỉ code Swift, ~700 KB, không có asset):
+
+GitHub → **Actions** → chọn workflow → **Run workflow**. Chạy ~4 phút trên `macos-15`.
+Kết quả được đẩy lên nhánh `build` / `build-alicia` để tải bằng git (không cần token):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\prepare-assets.ps1
+powershell -ExecutionPolicy Bypass -File .\tools\fetch-shell.ps1 `
+    -Branch build-alicia -FileName MotherAlicia-shell.ipa `
+    -OutFile C:\Users\thuan\Downloads\MotherAlicia-shell.ipa
 ```
 
-Script copy đúng những gì game cần rồi áp 3 patch:
+**2. Nhúng asset + save vào shell** (trên Windows, không cần Mac):
 
-| Patch | File | Lý do |
+```powershell
+python tools\pack-game.py `
+    --shell  C:\Users\thuan\Downloads\MotherAlicia-shell.ipa `
+    --source "C:\Users\thuan\Downloads\New folder (4)\RJ01355493-The Branded Mother, Alicia" `
+    --out    C:\Users\thuan\Downloads\MotherAlicia.ipa `
+    --app-name MotherAlicia
+```
+
+Game 1 dùng `tools\build-all.ps1` (đường cũ, đã test), hoặc cùng lệnh trên với `--shell`/`--source` tương ứng.
+
+`pack-game.py` **stream** file thẳng từ thư mục game vào ZIP (không copy 1.5 GB ra đĩa tạm),
+rồi tự kiểm tra: không có entry trùng, không có `\`, có đủ `Info.plist` + binary + `web/`,
+ảnh `_patch` giải mã ngược đúng bytes gốc, save giải nén được.
+
+**3. Cài lên iPhone** — xem mục dưới.
+
+## Save của bản PC
+
+Đây là chỗ dễ mất dữ liệu nhất, vì **hai nền tảng lưu ở hai nơi khác nhau**:
+
+| | Bản PC (NW.js) | Bản iOS (browser engine) |
 |---|---|---|
-| `onEffekseerError` → boot tiếp | `js/main.js` | WASM lỗi không còn làm treo game |
-| `viewport-fit=cover` | `index.html` | canvas không bị lệch vì tai thỏ |
-| layout full-bleed | `index.html` | nền đen, không scroll, không select |
+| Nơi lưu | file `save/*.rmmzsave` | IndexedDB (`localforage`) |
+| Hàm | `saveToLocalFile` / `loadFromLocalFile` | `saveToForage` / `loadFromForage` |
 
-## Bước 2 — Build bằng GitHub Actions (không cần Mac)
+Nếu chỉ copy thư mục `save/` vào IPA thì **game sẽ không thấy gì**, vì engine đang chạy ở
+chế độ browser và chỉ đọc IndexedDB.
 
-Repo local **đã được `git init` + commit sẵn** (14 file, ~40 KB). Chỉ cần tạo repo rỗng trên GitHub (private), rồi:
+`pack-game.py` xử lý như sau:
+
+1. Copy `save/*.rmmzsave` vào `web/save/`.
+2. Phá `StorageManager` trong `js/rmmz_managers.js` (3 hàm: `loadFromForage`, `forageExists`,
+   `removeForage`) để có thêm fallback đọc từ bundle.
+3. Nhúng luôn nội dung save (base64) vào `index.html` — nhờ vậy save có mặt **trước frame đầu
+   tiên**, màn hình title hiện `Continue` ngay lần chạy đầu, không có race với `fetch`.
+
+Hành vi sau khi cài:
+
+- Save trong bundle được đọc như save bình thường; load/save tiếp tục đúng chỗ.
+- Khi bạn **ghi đè** một slot trong game, slot đó chuyển sang IndexedDB và từ đó IndexedDB
+  là bản chính.
+- Khi bạn **xoá** một slot trong game, một "bia" (`ios.deletedSaves` trong `localStorage`)
+  được ghi lại để slot đó không hiện lại sau khi khởi động.
+- `config.rmmzsave` (âm lượng, alwaysDash…) cũng được mang theo.
+- Ký lại app (7 ngày/lần) **không mất save** — container giữ nguyên. Xoá app thì mất.
+
+Một lưu ý về định dạng: MZ trên desktop ghi `pako.deflate(json, {to:"string"})` qua
+`fs.writeFileSync(path, string)`, nên file trên đĩa là **UTF-8 của một binary string**, không
+phải zlib thô. `pack-game.py` chuẩn hoá lại thành zlib thật trước khi nhúng — đây chính là lỗi
+khiến bản build đầu tiên báo `invalid distance too far back` khi load save.
+
+Muốn build lại kèm save mới: chép file save mới vào `save/` của thư mục game rồi chạy lại
+`pack-game.py`. Có thể tắt bằng `--no-saves`.
+
+## Asset mã hoá và thư mục `_patch`
+
+Game Mother Alicia bật `hasEncryptedImages` / `hasEncryptedAudio`: ảnh tồn tại dưới dạng
+`img/**/Foo.png_`, engine tải bằng XHR rồi giải mã bằng `Utils.decryptArrayBuffer` với key
+trong `data/System.json`. **Không cần làm gì** — copy nguyên bytes, engine tự giải mã trong
+WebView.
+
+Thư mục `_patch/` (770 ảnh PNG **không** mã hoá) là patch art của tác giả, được plugin
+`PatchSwitchAdvanced.js` áp dụng lúc chạy bằng Node `fs`. Trên iOS không có `fs` nên plugin
+tự tắt. `pack-game.py` thay thế nó: mã hoá từng ảnh trong `_patch/img/pictures/Foo.png` rồi
+ghi thành `img/pictures/Foo.png_` (header `RPGMV` + XOR 16 byte đầu với key). Kết quả giống
+hệt bản PC, 770/770 ảnh đã được kiểm chứng giải mã ngược.
+
+## Chạy thử trên PC trước khi cài
 
 ```powershell
-cd C:\Users\thuan\Downloads\VillageOfLewd-ios
-powershell -ExecutionPolicy Bypass -File .\tools\push-to-github.ps1 thuan\village-lewd-ios
+python tools\preview-game.py --source "C:\...\RJ01355493-The Branded Mother, Alicia" --port 8126
 ```
 
-Script tự thêm remote, kiểm tra `web/` không bị track, rồi push. Lần đầu Git Credential Manager sẽ mở trình duyệt để đăng nhập GitHub.
+Server áp dụng **đúng** các patch như bản IPA (viewport, effekseer fallback, mã hoá `_patch`,
+save đã chuẩn hoá). Mở `http://127.0.0.1:8126/` bằng Chrome/Edge. Đây là cách nhanh nhất để
+kiểm tra một thay đổi trước khi build lại 1.5 GB.
 
-Nếu muốn làm tay:
+## Cài lên iPhone
 
-```powershell
-git remote add origin https://github.com/<user>/<repo>.git
-git push -u origin main
-```
-
-2. Vào tab **Actions** → workflow `build-ios` → **Run workflow** (chạy ~3–5 phút).
-
-3. Tải artifact **`VillageOfLewd-shell-ipa`** (file `VillageOfLewd-shell.ipa`, ~1 MB).
-
-## Bước 3 — Nhúng asset vào IPA
-
-Cách nhanh (một lệnh, tự tìm shell IPA trong `Downloads`):
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\build-all.ps1
-```
-
-Hoặc chỉ định rõ file:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\build-ipa.ps1 `
-    -ShellIpa .\VillageOfLewd-shell.ipa
-```
-
-Script tự kiểm tra lại cấu trúc IPA sau khi đóng gói (đường dẫn phải là `/`, không phải `\` — dùng `ZipFile.CreateFromDirectory` trên Windows sẽ tạo IPA sai chuẩn và Sideloadly từ chối).
-
-Ra `VillageOfLewd.ipa` (~1.2 GB, vẫn **chưa ký** — đúng như mong đợi).
-
-## Bước 4 — Cài lên iPhone
-
-1. Cài **Sideloadly** trên Windows (+ driver Apple Devices / iTunes nếu chưa có).
-2. Cắm iPhone, kéo `VillageOfLewd.ipa` vào Sideloadly, nhập Apple ID, **Start**.
+1. Cài **Sideloadly** (sideloadly.io) + iTunes / Apple Devices driver trên Windows.
+2. Cắm iPhone, kéo file `.ipa` vào Sideloadly, nhập Apple ID, **Start**.
 3. Trên iPhone: **Cài đặt → Cài đặt chung → VPN & Quản lý thiết bị → Tin cậy**.
-4. Mở app, xoay ngang máy.
+4. Mở app, **xoay ngang máy**, chạm màn hình một lần cho AudioContext mở khoá.
 
-Apple ID miễn phí: app hết hạn sau **7 ngày**, phải ký lại. Cài đè giữ nguyên bundle ID nên **save không mất**. Giới hạn 3 app cùng lúc. Nếu máy chạy iOS 14–16.x, **TrollStore** cài vĩnh viễn, không cần ký.
-
-## Nếu có Mac (nhanh hơn, debug được)
-
-```bash
-brew install xcodegen
-xcodegen generate
-open VillageOfLewd.xcodeproj     # chọn Team, cắm máy, Run
-```
+Apple ID miễn phí: app hết hạn sau **7 ngày** (ký lại, save còn), tối đa 3 app cùng lúc.
+iOS 14–16.x có thể dùng **TrollStore** để cài vĩnh viễn.
 
 ## Giới hạn đã biết
 
-- **Khung hình 16:9**: game là 1110×624. iPhone 19.5:9 sẽ có viền đen hai bên. Muốn lấp đầy thì phải sửa `data/System.json` (`advanced.screenWidth/Height`) và layout của 61 plugin đi kèm — rủi ro vỡ UI, không khuyến khích.
-- **Điều khiển**: MZ tự bật TouchUI khi UA là iPhone (D-pad ảo, 2 ngón = menu). Vài plugin gắn với bàn phím (`MessageSkip`, `ITB_DisableKeyInputs`) có thể không có nút tương ứng.
-- **RAM**: 1 GB ảnh. iPhone 12+ ổn; máy 2–3 GB RAM dễ bị iOS kill ở map lớn.
-- **Save** nằm trong IndexedDB của app. Xoá app = mất save. Ký đè thì còn.
+- **Khung hình**: game 1 là 1110×624 (16:9), game 2 là 1152×768 (3:2). iPhone 19.5:9 sẽ có
+  viền đen. Muốn lấp đầy phải sửa `System.json` + layout plugin — rủi ro vỡ UI.
+- **Điều khiển**: MZ tự bật TouchUI khi UA là iPhone (D-pad ảo, 2 ngón = menu). Vài plugin
+  gắn với bàn phím có thể không có nút tương ứng.
+- **RAM**: game 2 có 753 MB ảnh + 708 MB audio. iPhone 12+ ổn; máy 2–3 GB RAM dễ bị iOS kill
+  ở map lớn.
+- **Lần chạy đầu** chậm hơn (đọc asset từ bundle).
 - Không thể đưa lên App Store (web wrapper + nội dung 18+). Chỉ sideload cá nhân.
 
 ## Troubleshooting
 
 | Hiện tượng | Nguyên nhân / cách xử lý |
 |---|---|
-| Màn hình đen, có vòng xoay mãi | Mở Safari → Develop → iPhone để xem console (app bật `isInspectable`). Thường do asset chưa nhúng — kiểm tra `Payload/*.app/web/data/System.json` có trong IPA. |
-| Báo "Thiếu thư mục web/" | Chưa chạy `prepare-assets.ps1` hoặc chưa chạy `build-ipa.ps1` sau khi build shell. |
-| Không có tiếng | Chạm vào màn hình title một lần (iOS khoá AudioContext cho tới cú chạm đầu). |
-| Cài IPA lỗi "Unable to install" | IPA chưa ký → phải qua Sideloadly, không cài bằng AirDrop/Finder. |
-| App hết hạn sau 7 ngày | Bình thường với Apple ID free. Ký lại bằng Sideloadly, save vẫn còn. |
+| Màn hình đen, vòng xoay mãi | Xem console bằng Safari → Develop → iPhone (app bật `isInspectable`). Thường do thiếu asset — kiểm tra `Payload/*.app/web/data/System.json`. |
+| Báo "Thiếu thư mục web/" | Chưa nhúng asset vào shell IPA. |
+| Save PC không hiện | Phải build lại bằng `pack-game.py` (không chỉ copy `save/`), và không dùng `--no-saves`. |
+| Load save báo lỗi giải nén | File save chưa được chuẩn hoá — build lại bằng `pack-game.py` bản mới. |
+| Không có tiếng | Chạm màn hình title một lần (iOS khoá AudioContext). |
+| Cài IPA lỗi "Unable to install" | IPA chưa ký → phải qua Sideloadly, không AirDrop/Finder. |
+| App hết hạn sau 7 ngày | Bình thường với Apple ID free. Ký lại, save vẫn còn. |
