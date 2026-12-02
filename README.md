@@ -117,8 +117,38 @@ Một lưu ý về định dạng: MZ trên desktop ghi `pako.deflate(json, {to:
 phải zlib thô. `pack-game.py` chuẩn hoá lại thành zlib thật trước khi nhúng — đây chính là lỗi
 khiến bản build đầu tiên báo `invalid distance too far back` khi load save.
 
+**Port cố định là điều kiện để save không mất.** WebKit chia IndexedDB / localStorage theo
+origin `scheme://host:port`, mà `localforage` ghi save vào đúng origin đó. Nếu server bind port
+ngẫu nhiên thì mỗi lần mở app là một origin mới → save tạo trong game "biến mất" sau khi thoát.
+Vì vậy `App/LocalFileServer.swift` bind **port cố định khai báo trong Info.plist**
+(`GameServerPort`: 18765 cho game 1, 18766 cho game 2), chỉ fallback port khác khi port đó bận.
+
 Muốn build lại kèm save mới: chép file save mới vào `save/` của thư mục game rồi chạy lại
 `pack-game.py`. Có thể tắt bằng `--no-saves`.
+
+## Âm thanh: vì sao phải chuyển Ogg → AAC
+
+Game chỉ có **1144 file `.ogg_`** (708 MB) và `AudioManager.audioFileExt` bị tác giả hard-code
+thành `".ogg"`. iOS **không giải mã được Ogg Vorbis** cho tới Safari 18.4, mà app khai báo
+iOS 15.0 → trên máy iOS 15–18.3 sẽ không có tiếng.
+
+Nghiêm trọng hơn: `SceneManager` gọi `AudioManager.checkErrors()` **mỗi frame**, và hàm đó
+`throw ["LoadError", ...]` khi một buffer lỗi. Nghĩa là **một file nhạc không decode được sẽ
+làm hỏng cả game**, không chỉ mất tiếng.
+
+`pack-game.py` xử lý:
+
+1. Giải mã `.ogg_` → Ogg thật (header `RPGMV` + XOR 16 byte đầu).
+2. `ffmpeg` chuyển sang **AAC trong MP4 (`.m4a`)**, mặc định 128 kbps.
+3. Mã hoá lại thành `.m4a_` (đúng định dạng engine chờ).
+4. Vá `AudioManager.audioFileExt` → `".m4a"` (đúng như bản MZ chuẩn chạy trên iOS).
+5. Vá `AudioManager.throwLoadError` để lỗi audio chỉ `console.warn` và bỏ qua, không giết game.
+
+Kết quả: 708 MB Ogg → ~467 MB AAC, **nhỏ hơn bản gốc** mà máy iOS nào cũng phát được. Bản
+chuyển đổi được cache ở `%TEMP%\rpgmz-ios-audio\<tên game>-<hash>\128k\` nên lần đóng gói sau
+gần như tức thì (xoá thư mục này nếu muốn chuyển lại từ đầu). Cần `ffmpeg` trong PATH
+(`winget install Gyan.FFmpeg`); `--keep-ogg` để giữ nguyên Ogg, `--audio-bitrate 96k` nếu muốn
+nhẹ hơn.
 
 ## Asset mã hoá và thư mục `_patch`
 
@@ -140,8 +170,8 @@ python tools\preview-game.py --source "C:\...\RJ01355493-The Branded Mother, Ali
 ```
 
 Server áp dụng **đúng** các patch như bản IPA (viewport, effekseer fallback, mã hoá `_patch`,
-save đã chuẩn hoá). Mở `http://127.0.0.1:8126/` bằng Chrome/Edge. Đây là cách nhanh nhất để
-kiểm tra một thay đổi trước khi build lại 1.5 GB.
+save đã chuẩn hoá, Ogg → AAC + `audioFileExt=".m4a"`). Mở `http://127.0.0.1:8126/` bằng
+Chrome/Edge. Đây là cách nhanh nhất để kiểm tra một thay đổi trước khi build lại 1.5 GB.
 
 ## Cài lên iPhone
 
@@ -157,8 +187,10 @@ iOS 14–16.x có thể dùng **TrollStore** để cài vĩnh viễn.
 
 - **Khung hình**: game 1 là 1110×624 (16:9), game 2 là 1152×768 (3:2). iPhone 19.5:9 sẽ có
   viền đen. Muốn lấp đầy phải sửa `System.json` + layout plugin — rủi ro vỡ UI.
-- **Điều khiển**: MZ tự bật TouchUI khi UA là iPhone (D-pad ảo, 2 ngón = menu). Vài plugin
-  gắn với bàn phím có thể không có nút tương ứng.
+- **Điều khiển**: MZ không có D-pad ảo. Trên iPhone, **chạm vào bản đồ để nhân vật tự đi**
+  tới điểm đó (tap-to-move), chạm để nói chuyện / chọn menu, và có **nút menu trên màn hình**
+  (bật khi `ConfigManager.touchUI`, mặc định bật). Chạm 2 ngón = huỷ/thoát. Vài plugin gắn với
+  phím tắt bàn phím sẽ không có nút tương ứng.
 - **RAM**: game 2 có 753 MB ảnh + 708 MB audio. iPhone 12+ ổn; máy 2–3 GB RAM dễ bị iOS kill
   ở map lớn.
 - **Lần chạy đầu** chậm hơn (đọc asset từ bundle).
@@ -169,6 +201,7 @@ iOS 14–16.x có thể dùng **TrollStore** để cài vĩnh viễn.
 | Hiện tượng | Nguyên nhân / cách xử lý |
 |---|---|
 | Màn hình đen, vòng xoay mãi | Xem console bằng Safari → Develop → iPhone (app bật `isInspectable`). Thường do thiếu asset — kiểm tra `Payload/*.app/web/data/System.json`. |
+| Không có tiếng, log `LoadError` | Bản build chưa chuyển Ogg → AAC. Chạy lại `pack-game.py` (cần `ffmpeg`) và cài lại IPA. |
 | Báo "Thiếu thư mục web/" | Chưa nhúng asset vào shell IPA. |
 | Save PC không hiện | Phải build lại bằng `pack-game.py` (không chỉ copy `save/`), và không dùng `--no-saves`. |
 | Load save báo lỗi giải nén | File save chưa được chuẩn hoá — build lại bằng `pack-game.py` bản mới. |

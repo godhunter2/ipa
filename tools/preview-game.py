@@ -52,6 +52,12 @@ class Handler(BaseHTTPRequestHandler):
         if path in packer.save_bytes:
             return self._send(packer.save_bytes[path], "application/octet-stream")
 
+        # 3. audio: Ogg transcoded to AAC on the fly, encrypted like the IPA
+        if path.startswith("audio/") and (path.endswith(".m4a_") or path.endswith(".m4a")):
+            payload = self._audio_payload(path)
+            if payload is not None:
+                return self._send(payload, "audio/mp4")
+
         if not os.path.isfile(full):
             self.send_response(404)
             self.end_headers()
@@ -64,6 +70,24 @@ class Handler(BaseHTTPRequestHandler):
         if arc.endswith((".html", ".js", ".css", ".json")):
             data, _ = packer.apply_text_patches(arc, data)
         self._send(data, MIME.get(os.path.splitext(path)[1].lower(), "application/octet-stream"))
+
+    def _audio_payload(self, path):
+        stem = path[:-1] if path.endswith("_") else path
+        stem = stem[: -len(".m4a")]
+        for ext in (".ogg_", ".oga_", ".opus_", ".ogg", ".oga", ".opus"):
+            src = os.path.join(ROOT, (stem + ext).replace("/", os.sep))
+            if not os.path.isfile(src):
+                continue
+            dest = os.path.join(packer.audio_cache, (stem + ".m4a").replace("/", os.sep))
+            fresh = (os.path.isfile(dest) and os.path.getsize(dest) > 0
+                     and os.path.getmtime(dest) >= os.path.getmtime(src))
+            if not fresh:
+                err = packer.transcode_one(src, dest)
+                if err:
+                    return ("transcode failed: " + err).encode("utf-8")
+            data = open(dest, "rb").read()
+            return packer.encrypt(data) if packer.enc_audio else data
+        return None
 
     def _send(self, data, ctype):
         self.send_response(200)
@@ -82,6 +106,7 @@ def main():
     a = ap.parse_args()
     ROOT = os.path.abspath(a.source)
     packer = pk.Packer("unused", ROOT, "unused")
+    packer.force_audio_patch = True
     print("serving %s on http://127.0.0.1:%d/" % (ROOT, a.port), flush=True)
     ThreadingHTTPServer(("127.0.0.1", a.port), Handler).serve_forever()
 

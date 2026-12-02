@@ -12,6 +12,9 @@ What it handles that a plain zip does not:
     encrypted files are copied verbatim.
   * A ``_patch/`` folder of plain PNG replacements - those are re-encrypted on
     the fly into the matching ``img/pictures/<name>.png_`` entry.
+  * Audio - Ogg / MP3 / WAV tracks are transcoded to AAC (``.m4a``) with ffmpeg.
+    iOS cannot decode Ogg Vorbis before Safari 18.4, and RPG Maker throws on the
+    first audio buffer that fails, so the shipped format has to be AAC.
   * Existing PC save files - ``save/*.rmmzsave`` is bundled and StorageManager
     is patched to read them from the app until a slot is overwritten/deleted.
     On iOS the engine writes saves to IndexedDB (localforage), so without this
@@ -28,12 +31,17 @@ Usage:
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 # ---------------------------------------------------------------------------
@@ -69,6 +77,37 @@ VIEWPORT_PATCH = (
     '<meta name="viewport" content="width=device-width, initial-scale=1, '
     'maximum-scale=1, user-scalable=no, viewport-fit=cover, shrink-to-fit=no">',
     "viewport-fit=cover",
+)
+
+# Audio formats the WebView can decode. Everything else is transcoded, because
+# the patched AudioManager asks for one extension only (".m4a"): Ogg Vorbis
+# only works on Safari 18.4+, and this game ships nothing but .ogg.
+AUDIO_NATIVE_EXT = (".m4a", ".aac")
+
+AUDIO_EXT_PATCH = (
+    "js/rmmz_managers.js",
+    r'AudioManager\.audioFileExt = function\(\) \{\s*return "\.ogg";\s*\};',
+    """AudioManager.audioFileExt = function() {
+    // [iOS] AAC inside .m4a is the one format every supported iOS version
+    // decodes natively; the shipped Ogg files were transcoded to it.
+    return ".m4a";
+};""",
+    "[iOS] AAC",
+)
+
+# A single undecodable file must never stop the game loop.
+AUDIO_ERROR_PATCH = (
+    "js/rmmz_managers.js",
+    r'AudioManager\.throwLoadError = function\(webAudio\) \{\s*'
+    r'const retry = webAudio\.retry\.bind\(webAudio\);\s*'
+    r'throw \["LoadError", webAudio\.url, retry\];\s*\};',
+    """AudioManager.throwLoadError = function(webAudio) {
+    // [iOS] checkErrors() runs every frame, so throwing here would end the
+    // whole game because of one missing effect track. Log and move on.
+    console.warn("[ios] audio failed to load:", webAudio.url);
+    webAudio._hasError = false;
+};""",
+    "[ios] audio failed",
 )
 
 # Replaces loadFromForage / forageExists / removeForage in one go.
@@ -148,13 +187,26 @@ def mb(n):
 
 class Packer:
     def __init__(self, shell, source, out, app_name=None, patch_dir="_patch",
-                 with_saves=True):
+                 with_saves=True, audio_bitrate="128k", audio_cache=None,
+                 ffmpeg=None, transcode_audio=True):
         self.shell = shell
         self.source = os.path.abspath(source)
         self.out = out
         self.patch_dir = os.path.join(self.source, patch_dir)
         self.app_name = app_name
         self.with_saves = with_saves
+
+        self.audio_bitrate = audio_bitrate
+        self.transcode_audio = transcode_audio
+        self.ffmpeg = ffmpeg or shutil.which("ffmpeg")
+        cache_root = audio_cache or os.path.join(tempfile.gettempdir(), "rpgmz-ios-audio")
+        # Cache keyed by source folder + bitrate so repeated packs are instant.
+        digest = hashlib.sha1(self.source.lower().encode("utf-8")).hexdigest()[:10]
+        folder = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(self.source)) or "game"
+        self.audio_cache = os.path.join(cache_root, "%s-%s" % (folder, digest), audio_bitrate)
+        self.audio_map = {}      # arcname -> cached .m4a on disk
+        self.audio_arcs = set()  # arcnames that still have to be encrypted
+        self.force_audio_patch = False  # preview server: patch even without a plan
 
         data_dir = os.path.join(self.source, "data")
         system_json = os.path.join(data_dir, "System.json")
@@ -209,6 +261,94 @@ class Packer:
             self.save_modes[name] = mode
             names.append(name[: -len(".rmmzsave")])
         return names
+
+    # -- audio --------------------------------------------------------------
+    def decrypt_file(self, path):
+        """Returns the plain payload of an encrypted RPG Maker asset."""
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        if raw[:16] != RPGM_HEADER:
+            return raw
+        body = bytearray(raw[16:])
+        for i in range(16):
+            body[i] ^= self.key[i]
+        return bytes(body)
+
+    def audio_arc(self, rel):
+        """audio/bgm/x.ogg_ -> web/audio/bgm/x.m4a_"""
+        base = rel[:-1] if rel.endswith("_") else rel
+        base = os.path.splitext(base)[0]
+        return "web/" + base + ".m4a" + ("_" if self.enc_audio else "")
+
+    def prepare_audio(self, jobs):
+        """Transcodes Ogg/Opus tracks to AAC once, into a reusable cache."""
+        if not jobs:
+            return
+        if not self.ffmpeg:
+            raise SystemExit(
+                "This game ships audio in a format iOS cannot decode (Ogg/MP3/"
+                "WAV are being normalised to AAC).\nInstall ffmpeg, e.g.\n"
+                "  winget install Gyan.FFmpeg\n"
+                "or pass --keep-ogg to ship the original files anyway.")
+
+        todo = []
+        reused = 0
+        for arc, src in jobs:
+            rel = arc[len("web/"):]
+            if rel.endswith("_"):
+                rel = rel[:-1]
+            dest = os.path.join(self.audio_cache, rel.replace("/", os.sep))
+            self.audio_map[arc] = dest
+            if (os.path.isfile(dest) and os.path.getsize(dest) > 0
+                    and os.path.getmtime(dest) >= os.path.getmtime(src)):
+                reused += 1
+            else:
+                todo.append((src, dest, arc))
+
+        print("  audio -> AAC   : %d tracks (%d cached, %d to convert, %s)"
+              % (len(jobs), reused, len(todo), self.audio_bitrate))
+        if not todo:
+            return
+
+        workers = min(8, max(2, (os.cpu_count() or 4)))
+        failures = []
+        done = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(self.transcode_one, src, dest): arc
+                       for src, dest, arc in todo}
+            for fut in as_completed(futures):
+                arc = futures[fut]
+                err = fut.result()
+                done += 1
+                if err:
+                    failures.append((arc, err))
+                elif done % 100 == 0 or done == len(todo):
+                    print("    %d / %d converted" % (done, len(todo)))
+                    sys.stdout.flush()
+
+        if failures:
+            for arc, err in failures[:5]:
+                print("   FAILED %s: %s" % (arc, err))
+            raise SystemExit("%d audio files could not be converted" % len(failures))
+
+    def transcode_one(self, src, dest):
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        tmp = dest + ".part"
+        cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+               "-threads", "1", "-i", "pipe:0", "-vn", "-map_metadata", "-1",
+               "-c:a", "aac", "-b:a", self.audio_bitrate,
+               "-movflags", "+faststart", "-f", "mp4", tmp]
+        try:
+            proc = subprocess.run(cmd, input=self.decrypt_file(src),
+                                  stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE, timeout=600)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return str(exc)
+        if proc.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+            lines = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+            return lines[-1] if lines else "ffmpeg exit code %d" % proc.returncode
+        os.replace(tmp, dest)
+        return None
 
     # -- patch dir ----------------------------------------------------------
     def patched_images(self):
@@ -279,6 +419,9 @@ class Packer:
         if self.save_names:
             patches.append(("js/rmmz_managers.js", SAVE_PATCH_RE, SAVE_PATCH_JS,
                             "loadFromBundle"))
+        if self.audio_arcs or self.force_audio_patch:
+            patches.append(AUDIO_EXT_PATCH)
+            patches.append(AUDIO_ERROR_PATCH)
         return patches
 
     def apply_text_patches(self, arcname, data):
@@ -334,6 +477,7 @@ class Packer:
             print("    %-18s %s" % (name, self.save_modes.get(name + ".rmmzsave", "?")))
 
         plan = []
+        audio_jobs = []
         handled_patch = set(patched)
         skipped = []
         for d in GAME_DIRS:
@@ -353,6 +497,14 @@ class Packer:
                     if name.lower().endswith(SKIP_EXT):
                         skipped.append(rel)
                         continue
+                    if d == "audio" and self.transcode_audio:
+                        # audioFileExt() is patched to ".m4a", so every track
+                        # has to end up in that container.
+                        stem = name[:-1] if name.endswith("_") else name
+                        ext = os.path.splitext(stem)[1].lower()
+                        if ext and ext not in AUDIO_NATIVE_EXT:
+                            audio_jobs.append((self.audio_arc(rel), full))
+                            continue
                     plan.append((arc, full))
         for name in GAME_ROOT_FILES:
             full = os.path.join(self.source, name)
@@ -362,8 +514,15 @@ class Packer:
 
         if dry_run:
             total = sum(os.path.getsize(p) for _, p in plan)
+            print("  audio -> AAC   : %d tracks would be converted to %s"
+                  % (len(audio_jobs), self.audio_bitrate))
             print("  files          : %d (%s)" % (len(plan), mb(total)))
             return
+
+        if audio_jobs:
+            self.prepare_audio(audio_jobs)
+            self.audio_arcs = {arc for arc, _ in audio_jobs}
+            plan.extend((arc, self.audio_map[arc]) for arc, _ in audio_jobs)
 
         if os.path.exists(self.out):
             os.remove(self.out)
@@ -393,6 +552,9 @@ class Packer:
 
                 if arc in self.save_bytes:
                     data = self.save_bytes[arc]
+                elif arc in self.audio_map:
+                    with open(self.audio_map[arc], "rb") as fh:
+                        data = fh.read()
                 else:
                     with open(src, "rb") as fh:
                         data = fh.read()
@@ -400,7 +562,7 @@ class Packer:
                     data, applied = self.apply_text_patches(arc[len("web/"):], data)
                     for a in applied:
                         print("  patched        : %s" % a)
-                elif arc in patched:
+                elif arc in patched or (arc in self.audio_arcs and self.enc_audio):
                     data = self.encrypt(data)
 
                 mtime = datetime.fromtimestamp(os.path.getmtime(src)).timetuple()[:6]
@@ -478,8 +640,30 @@ class Packer:
                     body[i] ^= self.key[i]
                 if bytes(body) != open(src, "rb").read():
                     raise SystemExit("patched image failed round-trip: %s" % arc)
-            print("  structure      : ok (%d files, %d art entries spot-checked, %d saves)"
-                  % (len(plan), min(3, len(art)), len(self.save_names)))
+
+            # Transcoded audio: real MP4/AAC behind the RPGMV header.
+            if self.audio_arcs:
+                managers = z.read("Payload/%s/web/js/rmmz_managers.js" % self.app).decode("utf-8")
+                if 'return ".m4a";' not in managers or "[iOS] AAC" not in managers:
+                    raise SystemExit("AudioManager.audioFileExt patch was not applied")
+                if "[ios] audio failed" not in managers:
+                    raise SystemExit("non-fatal audio error patch was not applied")
+                audio = sorted(self.audio_arcs)
+                for arc in audio[:2]:
+                    raw = z.read("Payload/%s/%s" % (self.app, arc))
+                    if raw[:16] != RPGM_HEADER:
+                        raise SystemExit("audio entry has no RPGMV header: %s" % arc)
+                    body = bytearray(raw[16:])
+                    for i in range(16):
+                        body[i] ^= self.key[i]
+                    if bytes(body[4:8]) != b"ftyp":
+                        raise SystemExit("audio entry is not an MP4/AAC file: %s" % arc)
+                if not any(n.endswith((".m4a", ".m4a_")) for n in names):
+                    raise SystemExit("no .m4a audio entries in output")
+
+            print("  structure      : ok (%d files, %d art entries spot-checked, "
+                  "%d audio tracks, %d saves)"
+                  % (len(plan), min(3, len(art)), len(self.audio_arcs), len(self.save_names)))
         finally:
             z.close()
 
@@ -498,13 +682,19 @@ def main():
     ap.add_argument("--app-name", help="expected target name, e.g. MotherAlicia")
     ap.add_argument("--patch-dir", default="_patch", help="folder of plain PNG updates")
     ap.add_argument("--no-saves", action="store_true", help="do not bundle save/*.rmmzsave")
+    ap.add_argument("--keep-ogg", action="store_true",
+                    help="ship the original audio format (silent on iOS < 18.4)")
+    ap.add_argument("--audio-bitrate", default="128k", help="AAC bitrate, default 128k")
+    ap.add_argument("--audio-cache", help="folder for converted audio (default: temp dir)")
+    ap.add_argument("--ffmpeg", help="path to ffmpeg.exe (default: from PATH)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
     print("==> packing")
     print("  source         : %s" % args.source)
     Packer(args.shell, args.source, args.out, args.app_name, args.patch_dir,
-           not args.no_saves).run(args.dry_run)
+           not args.no_saves, args.audio_bitrate, args.audio_cache,
+           args.ffmpeg, not args.keep_ogg).run(args.dry_run)
 
 
 if __name__ == "__main__":
