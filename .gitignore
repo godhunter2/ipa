@@ -14,3 +14,7 @@ build/
 
 # Build output
 *.ipa
+
+# Python bytecode
+__pycache__/
+*.pyc
